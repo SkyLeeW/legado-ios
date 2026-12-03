@@ -403,7 +403,14 @@ private final class ReaderHTTPSpeechQueue: NSObject {
         try Task.checkCancellation()
         let value = try AVAudioPlayer(data: audio.data)
         guard value.prepareToPlay() else { throw CocoaError(.fileReadCorruptFile) }
-        let fileURL = directory.appendingPathComponent(UUID().uuidString + (engine.mimo != nil ? ".wav" : engine.edge != nil ? ".mp3" : ".audio"))
+        // 使用实际音频类型命名缓存文件，供 AVQueuePlayer 在入队时识别容器。
+        let fileExtension: String
+        switch audio.contentType {
+        case "audio/wav", "audio/x-wav": fileExtension = "wav"
+        case "audio/mpeg": fileExtension = "mp3"
+        default: fileExtension = "audio"
+        }
+        let fileURL = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(fileExtension)
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             createdDirectory = true

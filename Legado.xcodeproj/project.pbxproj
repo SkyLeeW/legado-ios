@@ -105,6 +105,7 @@
 		E71000000000000000000002 /* EdgeTTS.swift in Sources */ = {isa = PBXBuildFile; fileRef = E72000000000000000000002; };
 		E71000000000000000000003 /* EdgeTTSGEC.swift in Sources */ = {isa = PBXBuildFile; fileRef = E72000000000000000000003; };
 		E71000000000000000000004 /* EdgeTTSProtocol.swift 协议与时间轴 */ = {isa = PBXBuildFile; fileRef = E72000000000000000000004; };
+		E71000000000000000000005 /* FishTTS.swift 渠道与时间轴 */ = {isa = PBXBuildFile; fileRef = E72000000000000000000005; };
 		B10000000000000000000027 /* BookshelfReadViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000027 /* BookshelfReadViewModel.swift */; };
 		B10000000000000000000028 /* BookDetailViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000028 /* BookDetailViewModel.swift */; };
 		910000000000000000000001 /* ApplicationSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = E20000000000000000000001 /* ApplicationSettings.swift */; };
@@ -244,6 +245,7 @@
 		E72000000000000000000002 /* EdgeTTS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EdgeTTS.swift; sourceTree = "<group>"; };
 		E72000000000000000000003 /* EdgeTTSGEC.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EdgeTTSGEC.swift; sourceTree = "<group>"; };
 		E72000000000000000000004 /* EdgeTTSProtocol.swift 协议与时间轴 */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EdgeTTSProtocol.swift; sourceTree = "<group>"; };
+		E72000000000000000000005 /* FishTTS.swift 渠道与时间轴 */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FishTTS.swift; sourceTree = "<group>"; };
 		D20000000000000000000001 /* Legado.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Legado.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B20000000000000000000027 /* BookshelfReadViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookshelfReadViewModel.swift; sourceTree = "<group>"; };
 		B20000000000000000000028 /* BookDetailViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookDetailViewModel.swift; sourceTree = "<group>"; };
@@ -585,6 +587,7 @@
 				E72000000000000000000002 /* EdgeTTS.swift */,
 				E72000000000000000000003 /* EdgeTTSGEC.swift */,
 				E72000000000000000000004 /* EdgeTTSProtocol.swift 协议与时间轴 */,
+				E72000000000000000000005 /* FishTTS.swift 渠道与时间轴 */,
 			);
 			path = TTS;
 			sourceTree = "<group>";
@@ -864,6 +867,7 @@
 				E71000000000000000000002 /* EdgeTTS.swift in Sources */,
 				E71000000000000000000003 /* EdgeTTSGEC.swift in Sources */,
 				E71000000000000000000004 /* EdgeTTSProtocol.swift 协议与时间轴 */,
+				E71000000000000000000005 /* FishTTS.swift 渠道与时间轴 */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -941,7 +945,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 0.1.25;
+				MARKETING_VERSION = 0.1.26;
 				OTHER_LDFLAGS = "$(inherited) -lsqlite3";
 				PRODUCT_BUNDLE_IDENTIFIER = com.epiboly.legado;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -961,7 +965,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = App/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 0.1.25;
+				MARKETING_VERSION = 0.1.26;
 				OTHER_LDFLAGS = "$(inherited) -lsqlite3";
 				PRODUCT_BUNDLE_IDENTIFIER = com.epiboly.legado;
 				PRODUCT_NAME = "$(TARGET_NAME)";

@@ -53,22 +53,25 @@ public enum MiMoTTSError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
-/// 按引擎隔离存储密钥，配置导出与数据库均不包含密钥。
-public enum MiMoTTSKeychain {
+/// 按渠道类型和引擎编号隔离密钥，MiMo 继续使用原有 Keychain 服务名。
+public enum TTSKeychain: String {
+    case mimo = "io.legado.mimo-tts"
+    case fish = "io.legado.fish-tts"
+
     /// 读取密钥；尚未配置时返回空值，其余 Keychain 错误正常抛出。
-    public static func load(engineID: Int64) throws -> String? {
+    public func load(engineID: Int64) throws -> String? {
         var query = itemQuery(engineID: engineID)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess else { throw MiMoTTSError.keychain(status) }
+        guard status == errSecSuccess else { throw storageError(status) }
         return String(decoding: result as! Data, as: UTF8.self)
     }
 
     /// 更新已有密钥或创建新条目，首次解锁后允许后台听书读取。
-    public static func save(_ apiKey: String, engineID: Int64) throws {
+    public func save(_ apiKey: String, engineID: Int64) throws {
         var query = itemQuery(engineID: engineID)
         let attributes: [String: Any] = [
             kSecValueData as String: Data(apiKey.utf8),
@@ -79,24 +82,32 @@ public enum MiMoTTSKeychain {
             query.merge(attributes) { _, value in value }
             status = SecItemAdd(query as CFDictionary, nil)
         }
-        guard status == errSecSuccess else { throw MiMoTTSError.keychain(status) }
+        guard status == errSecSuccess else { throw storageError(status) }
     }
 
     /// 删除渠道时同时移除对应密钥，已不存在的条目无需再次删除。
-    public static func delete(engineID: Int64) throws {
+    public func delete(engineID: Int64) throws {
         let status = SecItemDelete(itemQuery(engineID: engineID) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw MiMoTTSError.keychain(status)
+            throw storageError(status)
         }
     }
 
     /// 使用固定服务名和引擎编号唯一定位密钥条目。
-    private static func itemQuery(engineID: Int64) -> [String: Any] {
+    private func itemQuery(engineID: Int64) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "io.legado.mimo-tts",
+            kSecAttrService as String: rawValue,
             kSecAttrAccount as String: String(engineID)
         ]
+    }
+
+    /// 将系统存储错误标记为实际渠道，便于用户定位无法保存或读取的密钥。
+    private func storageError(_ status: OSStatus) -> any Error {
+        switch self {
+        case .mimo: MiMoTTSError.keychain(status)
+        case .fish: FishTTSError.keychain(status)
+        }
     }
 }
 

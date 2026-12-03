@@ -29,17 +29,42 @@ final class HttpTTSLibraryModel: ObservableObject {
         await persist(values)
     }
 
-    /// MiMo 密钥写入 Keychain，渠道配置保存成功后再更新列表。
-    func saveMiMo(_ value: HttpTTS, apiKey: String) async throws {
+    /// 密钥单独存入 Keychain，渠道配置保存失败时还原本次密钥修改。
+    func saveWithAPIKey(_ value: HttpTTS, apiKey: String, keychain: TTSKeychain) async throws {
         var value = value
         value.lastUpdateTime = Int64(Date().timeIntervalSince1970 * 1_000)
-        try MiMoTTSKeychain.save(apiKey, engineID: value.id)
+        let repository = try repository()
+        let previousKey = try keychain.load(engineID: value.id)
+        try keychain.save(apiKey, engineID: value.id)
         let values = sorted(engines.filter { $0.id != value.id } + [value])
-        try await repository().saveHttpTTS(values)
+        do {
+            try await repository.saveHttpTTS(values)
+        } catch let saveError {
+            do {
+                if let previousKey {
+                    try keychain.save(previousKey, engineID: value.id)
+                } else {
+                    try keychain.delete(engineID: value.id)
+                }
+            } catch {
+                throw CredentialRollbackError(save: saveError, rollback: error)
+            }
+            throw saveError
+        }
         engines = values
     }
 
-    /// 删除配置成功后清理对应的 MiMo 密钥，失败时保留错误信息。
+    /// 同时显示配置保存与密钥还原错误，便于定位部分写入的原因。
+    private struct CredentialRollbackError: LocalizedError {
+        let save: Error
+        let rollback: Error
+
+        var errorDescription: String? {
+            "保存渠道失败：\(save.localizedDescription)\n还原密钥失败：\(rollback.localizedDescription)"
+        }
+    }
+
+    /// 删除配置成功后清理相应的渠道密钥，失败时保留错误信息。
     func delete(at offsets: IndexSet) async {
         let removed = offsets.map { engines[$0] }
         var values = engines
@@ -47,8 +72,9 @@ final class HttpTTSLibraryModel: ObservableObject {
         do {
             try await repository().saveHttpTTS(values)
             engines = values
-            for engine in removed where engine.mimo != nil {
-                try MiMoTTSKeychain.delete(engineID: engine.id)
+            for engine in removed {
+                if engine.mimo != nil { try TTSKeychain.mimo.delete(engineID: engine.id) }
+                if engine.fish != nil { try TTSKeychain.fish.delete(engineID: engine.id) }
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -127,7 +153,8 @@ struct HttpTTSManagementView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(engine.name).foregroundStyle(.primary)
-                        Text(engine.edge?.voice ?? engine.url).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        Text(engine.fish?.model ?? engine.edge?.voice ?? engine.url)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
                 }
             }
@@ -144,6 +171,7 @@ struct HttpTTSManagementView: View {
                 Menu("新建", systemImage: "plus") {
                     Button("小米 MiMo 渠道") { editing = .miMoEngine() }
                     Button("Microsoft Edge 渠道") { editing = .edgeEngine() }
+                    Button("Fish Audio 渠道") { editing = .fishEngine() }
                     Button("自定义 HTTP 引擎") { editing = HttpTTS() }
                 }
                 Menu("更多", systemImage: "ellipsis.circle") {
@@ -172,11 +200,15 @@ struct HttpTTSManagementView: View {
             ReadingNavigationStack {
                 if let configuration = engine.mimo {
                     MiMoTTSEditorView(engine: engine, configuration: configuration) { value, apiKey in
-                        try await model.saveMiMo(value, apiKey: apiKey)
+                        try await model.saveWithAPIKey(value, apiKey: apiKey, keychain: .mimo)
                     }
                 } else if let configuration = engine.edge {
                     EdgeTTSEditorView(engine: engine, configuration: configuration) { value in
                         await model.save(value)
+                    }
+                } else if let configuration = engine.fish {
+                    FishTTSEditorView(engine: engine, configuration: configuration) { value, apiKey in
+                        try await model.saveWithAPIKey(value, apiKey: apiKey, keychain: .fish)
                     }
                 } else {
                     HttpTTSEditorView(engine: engine) { value in
@@ -335,7 +367,7 @@ private struct MiMoTTSEditorView: View {
             }
         }
         .task {
-            do { apiKey = try MiMoTTSKeychain.load(engineID: engine.id) ?? "" }
+            do { apiKey = try TTSKeychain.mimo.load(engineID: engine.id) ?? "" }
             catch { errorMessage = error.localizedDescription }
         }
         .onChange(of: apiKey) { _ in speech.stop() }
@@ -367,6 +399,105 @@ private struct MiMoTTSEditorView: View {
     }
 }
 
+
+/// Fish 渠道接受用户填写的模型名和音色编号，并复用在线听书的试听入口。
+@MainActor
+private struct FishTTSEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var speech = ReaderSpeechController()
+    @State private var apiKey = ""
+    @State private var model: String
+    @State private var referenceID: String
+    @State private var isSaving = false
+    @State private var errorMessage: String?
+    private let engine: HttpTTS
+    private let onSave: @MainActor (HttpTTS, String) async throws -> Void
+
+    /// 编辑时显示已保存的模型和音色，新建时由配置提供默认模型。
+    init(engine: HttpTTS, configuration: FishTTSConfiguration, onSave: @escaping @MainActor (HttpTTS, String) async throws -> Void) {
+        self.engine = engine
+        self.onSave = onSave
+        _model = State(initialValue: configuration.model)
+        _referenceID = State(initialValue: configuration.referenceID ?? "")
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                SecureField("API Key", text: $apiKey)
+                TextField("模型", text: $model, prompt: Text(FishTTSConfiguration.defaultModel))
+                TextField("音色 ID（可选）", text: $referenceID)
+            } footer: {
+                Text("音色 ID 留空时使用 Fish Audio 默认音色。密钥保存在本机，导出配置不包含密钥。")
+            }
+            .textInputAutocapitalization(.never)
+            .disableAutocorrection(true)
+            .disabled(isSaving)
+            Section {
+                if speech.isSpeaking || speech.isPaused {
+                    Button("停止试听", systemImage: "stop.fill") { speech.stop() }
+                } else {
+                    Button("保存并试听", systemImage: "play.fill") {
+                        Task { await save(preview: true) }
+                    }
+                    .disabled(!canSave)
+                }
+                if let errorMessage { Text(errorMessage).foregroundStyle(.red) }
+                if let error = speech.errorMessage { Text(error).foregroundStyle(.red) }
+            }
+        }
+        .navigationTitle("Fish Audio")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("关闭") { dismiss() }.disabled(isSaving)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("保存") { Task { await save(preview: false) } }
+                    .disabled(!canSave)
+            }
+        }
+        .task {
+            do { apiKey = try TTSKeychain.fish.load(engineID: engine.id) ?? "" }
+            catch { errorMessage = error.localizedDescription }
+        }
+        .onChange(of: apiKey) { _ in speech.stop() }
+        .onChange(of: model) { _ in speech.stop() }
+        .onChange(of: referenceID) { _ in speech.stop() }
+        .onDisappear { speech.stop() }
+        .interactiveDismissDisabled(isSaving)
+    }
+
+    /// 模型和密钥均有值时才允许保存，输入首尾空白不写入请求。
+    private var canSave: Bool {
+        !isSaving && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 保存后可使用当前模型和密钥重新合成试听，服务器错误会显示在表单。
+    private func save(preview: Bool) async {
+        guard canSave else { return }
+        isSaving = true
+        errorMessage = nil
+        speech.stop()
+        defer { isSaving = false }
+        let voice = referenceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        var value = engine
+        value.fish = .init(model: model.trimmingCharacters(in: .whitespacesAndNewlines),
+                           referenceID: voice.isEmpty ? nil : voice)
+        do {
+            try await onSave(value, apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+            if preview {
+                speech.configure(followsSystemRate: false, speechRate: 5, readByPage: true, streamsHTTPAudio: false)
+                speech.speakHTTP(engine: value, text: "你好，这是 Fish Audio 的听书声音。让我们一起读下一页。", cachePolicy: .reload)
+            } else {
+                dismiss()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
 
 /// Edge 渠道只开放音色选择，保存后可在现有听书引擎列表中使用。
 @MainActor

@@ -118,6 +118,7 @@ public actor HttpTTSService {
     private let cache: HttpTTSAudioCache
     private let miMoService: MiMoTTSService
     private let edgeService: EdgeTTSService
+    private let fishService: FishTTSService
 
     /// 注入网络、缓存和密钥读取方式，使渠道请求可独立验证。
     public init(
@@ -125,7 +126,8 @@ public actor HttpTTSService {
         networkPolicy: SourceNetworkPolicy = .shared,
         transport: any HTTPTransport = URLSessionHTTPTransport(),
         cache: HttpTTSAudioCache = .shared,
-        miMoAPIKey: @escaping @Sendable (Int64) throws -> String? = { try MiMoTTSKeychain.load(engineID: $0) }
+        miMoAPIKey: @escaping @Sendable (Int64) throws -> String? = { try TTSKeychain.mimo.load(engineID: $0) },
+        fishAPIKey: @escaping @Sendable (Int64) throws -> String? = { try TTSKeychain.fish.load(engineID: $0) }
     ) {
         self.init(
             urlBuilder: urlBuilder,
@@ -133,6 +135,7 @@ public actor HttpTTSService {
             transport: transport,
             cache: cache,
             miMoAPIKey: miMoAPIKey,
+            fishAPIKey: fishAPIKey,
             edgeWebSocket: URLSessionEdgeTTSWebSocketConnecting(),
             edgeClock: .shared
         )
@@ -144,7 +147,8 @@ public actor HttpTTSService {
         networkPolicy: SourceNetworkPolicy = .shared,
         transport: any HTTPTransport = URLSessionHTTPTransport(),
         cache: HttpTTSAudioCache = .shared,
-        miMoAPIKey: @escaping @Sendable (Int64) throws -> String? = { try MiMoTTSKeychain.load(engineID: $0) },
+        miMoAPIKey: @escaping @Sendable (Int64) throws -> String? = { try TTSKeychain.mimo.load(engineID: $0) },
+        fishAPIKey: @escaping @Sendable (Int64) throws -> String? = { try TTSKeychain.fish.load(engineID: $0) },
         edgeWebSocket: any EdgeTTSWebSocketConnecting,
         edgeClock: EdgeTTSClock = .shared
     ) {
@@ -154,17 +158,19 @@ public actor HttpTTSService {
         self.cache = cache
         self.miMoService = MiMoTTSService(transport: transport, apiKey: miMoAPIKey)
         self.edgeService = EdgeTTSService(transport: transport, webSocket: edgeWebSocket, clock: edgeClock)
+        self.fishService = FishTTSService(transport: transport, apiKey: fishAPIKey)
     }
 
     /// 按配置渠道合成可播放音频，试听时跳过已有缓存以验证实际请求。
     public func audio(engine: HttpTTS, text: String, speechRate: Int, cachePolicy: HttpTTSCachePolicy = .useCache, maximumAttempts: Int = 6, timeout: TimeInterval = 300) async throws -> HttpTTSAudio {
-        // Edge 的文字时间轴必须对应原始正文，不能先删除段首空白后再套用正文位置。
-        let text = engine.edge != nil ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 带时间轴的渠道保留段首空白，使返回位置始终对应缓存的原始正文。
+        let storesTimeline = engine.edge != nil || engine.fish != nil
+        let text = storesTimeline ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw HttpTTSServiceError.emptyText }
         let source = engine.bookSourceAdapter
         let cacheKey = try Self.cacheKey(engine: engine, text: text, speechRate: speechRate)
         if case .useCache = cachePolicy, let data = await cache.data(for: cacheKey) {
-            if engine.edge != nil {
+            if storesTimeline {
                 return try PropertyListDecoder().decode(HttpTTSAudio.self, from: data)
             }
             return .init(data: data, contentType: engine.contentType, finalURL: cacheURL(engine: engine))
@@ -178,6 +184,12 @@ public actor HttpTTSService {
         if let configuration = engine.edge {
             let audio = try await edgeService.audio(configuration: configuration, text: text, timeout: timeout)
             // MP3 和文字时间轴作为一个缓存条目保存，读取缓存也能同步翻页。
+            await cache.store(try PropertyListEncoder().encode(audio), for: cacheKey)
+            return audio
+        }
+        if let configuration = engine.fish {
+            let audio = try await fishService.audio(engineID: engine.id, configuration: configuration, text: text, timeout: timeout)
+            // Fish 缓存同时保留音频和时间轴，读缓存时也能跟随正文翻页。
             await cache.store(try PropertyListEncoder().encode(audio), for: cacheKey)
             return audio
         }
@@ -262,7 +274,7 @@ public actor HttpTTSService {
     /// 返回渠道定义的音频传输方式，MiMo / Edge 使用完整音频，其余 HTTP 渠道保留流式协议。
     public func audioStream(engine: HttpTTS, text: String, speechRate: Int, cachePolicy: HttpTTSCachePolicy = .useCache) async throws -> HttpTTSAudioStream {
         // MiMo 与 Edge 渠道使用完整音频，通用流式开关不改变渠道协议。
-        if engine.mimo != nil || engine.edge != nil {
+        if engine.mimo != nil || engine.edge != nil || engine.fish != nil {
             let value = try await audio(engine: engine, text: text, speechRate: speechRate, cachePolicy: cachePolicy)
             return Self.bufferedStream(data: value.data, contentType: value.contentType, finalURL: value.finalURL)
         }
@@ -362,6 +374,12 @@ public actor HttpTTSService {
             let text: String
             let speechRate: Int
         }
+        // 模型或音色变化会生成不同的音频，Fish 缓存按实际请求配置和原文区分。
+        struct FishCacheInput: Encodable {
+            let engineID: Int64
+            let configuration: FishTTSConfiguration
+            let text: String
+        }
         // 通用 HTTP 引擎可能通过 Header 或脚本选择音色，因此保留完整配置参与缓存。
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
@@ -370,6 +388,8 @@ public actor HttpTTSService {
             data = try encoder.encode(MiMoCacheInput(engineID: engine.id, configuration: configuration, text: text))
         } else if let configuration = engine.edge {
             data = try encoder.encode(EdgeCacheInput(engineID: engine.id, configuration: configuration, text: text))
+        } else if let configuration = engine.fish {
+            data = try encoder.encode(FishCacheInput(engineID: engine.id, configuration: configuration, text: text))
         } else {
             data = try encoder.encode(CacheInput(engine: engine, text: text, speechRate: speechRate))
         }
