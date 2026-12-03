@@ -408,6 +408,7 @@ private struct FishTTSEditorView: View {
     @State private var apiKey = ""
     @State private var model: String
     @State private var referenceID: String
+    @State private var showsVoicePicker = false
     @State private var isSaving = false
     @State private var errorMessage: String?
     private let engine: HttpTTS
@@ -427,6 +428,11 @@ private struct FishTTSEditorView: View {
                 SecureField("API Key", text: $apiKey)
                 TextField("模型", text: $model, prompt: Text(FishTTSConfiguration.defaultModel))
                 TextField("音色 ID（可选）", text: $referenceID)
+                Button("选择音色", systemImage: "list.bullet") {
+                    speech.stop()
+                    showsVoicePicker = true
+                }
+                .disabled(trimmedKey.isEmpty)
             } footer: {
                 Text("音色 ID 留空时使用 Fish Audio 默认音色。密钥保存在本机，导出配置不包含密钥。")
             }
@@ -434,11 +440,11 @@ private struct FishTTSEditorView: View {
             .disableAutocorrection(true)
             .disabled(isSaving)
             Section {
-                if speech.isSpeaking || speech.isPaused {
-                    Button("停止试听", systemImage: "stop.fill") { speech.stop() }
+                if speech.isSpeaking || speech.isPaused || speech.isBuffering {
+                    Button(speech.isBuffering ? "取消试听" : "停止试听", systemImage: "stop.fill") { speech.stop() }
                 } else {
-                    Button("保存并试听", systemImage: "play.fill") {
-                        Task { await save(preview: true) }
+                    Button("试听当前音色", systemImage: "play.fill") {
+                        preview(configuration.referenceID)
                     }
                     .disabled(!canSave)
                 }
@@ -453,8 +459,17 @@ private struct FishTTSEditorView: View {
                 Button("关闭") { dismiss() }.disabled(isSaving)
             }
             ToolbarItem(placement: .confirmationAction) {
-                Button("保存") { Task { await save(preview: false) } }
+                Button("保存") { Task { await save() } }
                     .disabled(!canSave)
+            }
+        }
+        .sheet(isPresented: $showsVoicePicker) {
+            ReadingNavigationStack {
+                FishVoicePickerView(service: service, engineID: engine.id, selectedID: configuration.referenceID,
+                                    canPreview: !configuration.model.isEmpty, speech: speech,
+                                    onPreview: { preview($0) }) { selectedID in
+                    referenceID = selectedID ?? ""
+                }
             }
         }
         .task {
@@ -470,32 +485,195 @@ private struct FishTTSEditorView: View {
 
     /// 模型和密钥均有值时才允许保存，输入首尾空白不写入请求。
     private var canSave: Bool {
-        !isSaving && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isSaving && !trimmedKey.isEmpty && !configuration.model.isEmpty
     }
 
-    /// 保存后可使用当前模型和密钥重新合成试听，服务器错误会显示在表单。
-    private func save(preview: Bool) async {
+    /// 列表和试听使用表单里的密钥，包括尚未保存的输入。
+    private var service: FishTTSService {
+        let key = trimmedKey
+        return FishTTSService(transport: URLSessionHTTPTransport.shared, apiKey: { _ in key })
+    }
+
+    private var trimmedKey: String { apiKey.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// 从表单取当前模型和音色，音色留空时按 Fish 默认设置发送。
+    private var configuration: FishTTSConfiguration {
+        let voice = referenceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .init(model: model.trimmingCharacters(in: .whitespacesAndNewlines),
+                     referenceID: voice.isEmpty ? nil : voice)
+    }
+
+    /// 每次用同一段文字试听候选音色，切换候选音色时播放器会取消前一次试听。
+    private func preview(_ voiceID: String?) {
+        let configuration = FishTTSConfiguration(model: configuration.model, referenceID: voiceID)
+        let service = service
+        let engineID = engine.id
+        speech.playHTTPPreview {
+            try await service.preview(engineID: engineID, configuration: configuration,
+                                      text: "你好。夜色渐深，窗外的雨慢了下来。她翻开手里的书，继续读下一页。")
+        }
+    }
+
+    /// 只有点保存才持久化当前模型、音色和密钥。
+    private func save() async {
         guard canSave else { return }
         isSaving = true
         errorMessage = nil
         speech.stop()
         defer { isSaving = false }
-        let voice = referenceID.trimmingCharacters(in: .whitespacesAndNewlines)
         var value = engine
-        value.fish = .init(model: model.trimmingCharacters(in: .whitespacesAndNewlines),
-                           referenceID: voice.isEmpty ? nil : voice)
+        value.fish = configuration
         do {
-            try await onSave(value, apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
-            if preview {
-                speech.configure(followsSystemRate: false, speechRate: 5, readByPage: true, streamsHTTPAudio: false)
-                speech.speakHTTP(engine: value, text: "你好，这是 Fish Audio 的听书声音。让我们一起读下一页。", cachePolicy: .reload)
-            } else {
-                dismiss()
-            }
+            try await onSave(value, trimmedKey)
+            dismiss()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+/// 浏览、试听和选择 Fish 音色，选中的编号只回填到渠道表单。
+@MainActor
+private struct FishVoicePickerView: View {
+    private struct Query: Equatable {
+        var search = ""
+        var page = 1
+        var ownedOnly = false
+        var attempt = 0
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    @State private var query = Query()
+    @State private var result: FishVoicePage?
+    @State private var isLoading = true
+    @State private var errorMessage: String?
+    @State private var previewingID: String?
+    let service: FishTTSService
+    let engineID: Int64
+    let selectedID: String?
+    let canPreview: Bool
+    @ObservedObject var speech: ReaderSpeechController
+    let onPreview: (String) -> Void
+    let onSelect: (String?) -> Void
+
+    var body: some View {
+        List {
+            Section {
+                Picker("音色来源", selection: Binding(get: { query.ownedOnly }, set: {
+                    query = Query(search: query.search, ownedOnly: $0)
+                })) {
+                    Text("公开音色").tag(false)
+                    Text("我的音色").tag(true)
+                }
+                .pickerStyle(.segmented)
+                Button {
+                    select(nil)
+                } label: {
+                    Label("使用 Fish 默认音色", systemImage: selectedID == nil ? "checkmark.circle.fill" : "waveform")
+                }
+            }
+            Section {
+                if isLoading {
+                    ProgressView("正在获取音色…")
+                } else if let errorMessage {
+                    Text(errorMessage).foregroundStyle(.red)
+                    Button("重试") { query.attempt += 1 }
+                } else if let result {
+                    if result.items.isEmpty { Text("没有找到音色").foregroundStyle(.secondary) }
+                    ForEach(result.items) { voice in voiceRow(voice) }
+                    if query.page > 1 || result.canLoadNext(after: query.page) {
+                        HStack {
+                            Button("上一页") { query.page -= 1 }.disabled(query.page == 1)
+                            Spacer()
+                            Text("第 \(query.page) 页").foregroundStyle(.secondary)
+                            Spacer()
+                            Button("下一页") { query.page += 1 }.disabled(!result.canLoadNext(after: query.page))
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                if previewingID != nil, let error = speech.errorMessage {
+                    Text(error).foregroundStyle(.red)
+                }
+            } footer: {
+                Text("试听使用当前模型合成示例，可能计入 Fish 用量。点音色名称回填 ID。")
+            }
+        }
+        .navigationTitle("选择 Fish 音色")
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $search, prompt: "搜索音色名称或关键词")
+        .onSubmit(of: .search) {
+            query = Query(search: search.trimmingCharacters(in: .whitespacesAndNewlines),
+                          ownedOnly: query.ownedOnly)
+        }
+        .onChange(of: search) { value in
+            if value.isEmpty { query = Query(ownedOnly: query.ownedOnly) }
+        }
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+        }
+        .task(id: query) { [query] in await load(query) }
+        .onDisappear { speech.stop() }
+    }
+
+    /// 行内两个按钮分别负责回填与试听，切换试听不会修改所选音色。
+    private func voiceRow(_ voice: FishVoice) -> some View {
+        let isPreviewing = previewingID == voice.id && (speech.isSpeaking || speech.isPaused || speech.isBuffering)
+        return HStack {
+            Button { select(voice.id) } label: {
+                HStack {
+                    Text(voice.title)
+                    Spacer()
+                    if voice.id == selectedID { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                }
+                .contentShape(Rectangle())
+            }
+            Button {
+                if isPreviewing {
+                    speech.stop()
+                } else {
+                    previewingID = voice.id
+                    onPreview(voice.id)
+                }
+            } label: {
+                if isPreviewing && speech.isBuffering {
+                    ProgressView()
+                } else {
+                    Image(systemName: isPreviewing ? "stop.fill" : "play.fill")
+                }
+            }
+            .accessibilityLabel(isPreviewing ? "停止试听" : "试听 \(voice.title)")
+            .disabled(!canPreview)
+        }
+        .buttonStyle(.borderless)
+    }
+
+    /// 改变搜索条件或页码时取消旧请求，只展示与当前查询一致的结果。
+    private func load(_ query: Query) async {
+        guard !Task.isCancelled else { return }
+        speech.stop()
+        previewingID = nil
+        isLoading = true
+        errorMessage = nil
+        do {
+            let page = try await service.voices(engineID: engineID, search: query.search,
+                                                page: query.page, ownedOnly: query.ownedOnly)
+            try Task.checkCancellation()
+            result = page
+            isLoading = false
+        } catch {
+            guard !Task.isCancelled else { return }
+            errorMessage = error.localizedDescription
+            isLoading = false
+        }
+    }
+
+    /// 选中音色关闭列表，保存动作留给渠道编辑页。
+    private func select(_ id: String?) {
+        speech.stop()
+        onSelect(id)
+        dismiss()
     }
 }
 

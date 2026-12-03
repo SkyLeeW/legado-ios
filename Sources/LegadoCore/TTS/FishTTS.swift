@@ -14,6 +14,37 @@ public struct FishTTSConfiguration: Codable, Hashable, Sendable {
     }
 }
 
+/// Fish 音色名称用于展示，官方唯一编号直接作为合成请求的 reference_id。
+struct FishVoice: Decodable, Identifiable, Sendable {
+    let id: String
+    let title: String
+
+    enum CodingKeys: String, CodingKey {
+        case id = "_id"
+        case title
+    }
+}
+
+/// 保留 Fish 返回的分页信息，并在服务省略 has_more 时使用可访问记录数计算下一页。
+struct FishVoicePage: Decodable, Sendable {
+    static let pageSize = 25
+    let items: [FishVoice]
+    private let total: Int
+    private let accessibleUpperBound: Int?
+    private let hasMore: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case items, total
+        case accessibleUpperBound = "accessible_upper_bound"
+        case hasMore = "has_more"
+    }
+
+    /// 一次请求固定 25 条，用服务给出的分页范围决定下一页是否可请求。
+    func canLoadNext(after page: Int) -> Bool {
+        hasMore ?? (page * Self.pageSize < min(total, accessibleUpperBound ?? total))
+    }
+}
+
 public extension HttpTTS {
     /// 创建能在统一听书队列中同时播放音频和跟随原文位置的 Fish 渠道。
     static func fishEngine() -> HttpTTS {
@@ -52,21 +83,72 @@ struct FishTTSService: Sendable {
     let transport: any HTTPTransport
     let apiKey: @Sendable (Int64) throws -> String?
 
+    /// 通过官方音色库接口搜索公开音色或当前工作区自己的音色。
+    func voices(engineID: Int64, search: String, page: Int, ownedOnly: Bool) async throws -> FishVoicePage {
+        var endpoint = URLComponents()
+        endpoint.scheme = "https"
+        endpoint.host = "api.fish.audio"
+        endpoint.path = "/model"
+        var query: [URLQueryItem] = [
+            .init(name: "page_size", value: String(FishVoicePage.pageSize)),
+            .init(name: "page_number", value: String(page)),
+            .init(name: "self", value: String(ownedOnly))
+        ]
+        if !search.isEmpty { query.append(.init(name: "title", value: search)) }
+        endpoint.queryItems = query
+        // 搜索词中的加号按字面发送，避免表单式查询解码将其当成空格。
+        endpoint.percentEncodedQuery = endpoint.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        var request = try authorizedRequest(to: endpoint.url!, engineID: engineID, timeout: 30)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let response = try await send(request)
+        return try JSONDecoder().decode(FishVoicePage.self, from: response.data)
+    }
+
+    /// 试听只取普通合成接口返回的 MP3，不改变频道配置或听书缓存。
+    func preview(engineID: Int64, configuration: FishTTSConfiguration, text: String) async throws -> Data {
+        let endpoint = URL(string: "https://api.fish.audio/v1/tts")!
+        let request = try synthesisRequest(to: endpoint, engineID: engineID, configuration: configuration,
+                                           text: text, accept: "audio/mpeg", timeout: 30)
+        let response = try await send(request)
+        return response.data
+    }
+
     /// 按用户指定的模型发起一次合成，保留 HTTP 状态及响应正文。
     func audio(engineID: Int64, configuration: FishTTSConfiguration, text: String, timeout: TimeInterval) async throws -> HttpTTSAudio {
+        let request = try synthesisRequest(to: FishTTSConfiguration.endpoint, engineID: engineID, configuration: configuration,
+                                           text: text, accept: "text/event-stream", timeout: timeout)
+        let response = try await send(request)
+        let stream = try FishTTSStream(data: response.data, text: text)
+        return .init(data: stream.audio, contentType: "audio/mpeg", finalURL: response.finalURL, speechBoundaries: stream.boundaries)
+    }
+
+    /// 试听、音色列表和听书共用 Fish 的 Bearer 鉴权，请求只使用当前渠道提供的密钥。
+    private func authorizedRequest(to endpoint: URL, engineID: Int64, timeout: TimeInterval) throws -> URLRequest {
         guard let key = try apiKey(engineID), !key.isEmpty else { throw FishTTSError.missingAPIKey }
+        var request = URLRequest(url: endpoint, timeoutInterval: timeout)
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    /// 普通合成和带时间轴合成共用模型、音色和正文参数，仅响应格式不同。
+    private func synthesisRequest(to endpoint: URL, engineID: Int64, configuration: FishTTSConfiguration,
+                                  text: String, accept: String, timeout: TimeInterval) throws -> URLRequest {
         let modelCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
         guard !configuration.model.isEmpty, configuration.model.unicodeScalars.allSatisfy(modelCharacters.contains) else {
             throw FishTTSError.invalidModel
         }
-        var request = URLRequest(url: FishTTSConfiguration.endpoint, timeoutInterval: timeout)
+        var request = try authorizedRequest(to: endpoint, engineID: engineID, timeout: timeout)
         request.httpMethod = "POST"
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue(accept, forHTTPHeaderField: "Accept")
         request.setValue(configuration.model, forHTTPHeaderField: "model")
         request.httpBody = try JSONEncoder().encode(Request(text: text, referenceID: configuration.referenceID))
 
+        return request
+    }
+
+    /// Fish 的列表与合成共用错误处理，HTTP 状态和服务返回的原因会显示给用户。
+    private func send(_ request: URLRequest) async throws -> HTTPResponse {
         let response: HTTPResponse
         do {
             response = try await transport.data(for: request)
@@ -78,8 +160,7 @@ struct FishTTSService: Sendable {
         guard (200...299).contains(response.statusCode) else {
             throw FishTTSError.api(status: response.statusCode, body: response.decodedText)
         }
-        let stream = try FishTTSStream(data: response.data, text: text)
-        return .init(data: stream.audio, contentType: "audio/mpeg", finalURL: response.finalURL, speechBoundaries: stream.boundaries)
+        return response
     }
 
     /// 关闭服务端文字归一化，让词时间轴尽可能沿用提交的原文。

@@ -112,7 +112,7 @@ Microsoft Edge 听书：进入「我的 → 在线朗读 → 新建 → Microsof
 
 后台准备：首次音频尚未生成或缓存耗尽时，听书队列会提前向 iOS 申请完成准备的后台时间。音频真正开始播放后结束该申请，由后台音频模式维持播放。iOS 提供的准备时间有限；耗尽时会暂停并显示原因，保留正文和已生成缓存，回到前台可继续播放，不会跳过尚未朗读的内容。
 
-Fish Audio 听书：进入「我的 → 在线朗读 → 新建 → Fish Audio 渠道」，填写 Fish API Key。模型默认是 `s3-pro-free`，可以手动填写其他 Fish 模型。音色 ID 对应 Fish 的 `reference_id`，留空使用服务默认音色。保存并试听后，在阅读设置中选择 Fish Audio；开启「跟随音频翻页」即可使用合成返回的文字时间轴。密钥保存在本机 Keychain，导出配置不含密钥。[Fish 时间轴接口](https://docs.fish.audio/api-reference/endpoint/openapi-v1/text-to-speech-stream-with-timestamps)
+Fish Audio 听书：进入「我的 → 在线朗读 → 新建 → Fish Audio 渠道」，填写 Fish API Key。模型默认是 `s3-pro-free`，可以手动填写其他 Fish 模型。点「选择音色」可搜索公开音色或自己的音色，逐个试听后点名称回填 ID。也可手填 `reference_id` 或留空使用默认音色。保存后在阅读设置中选择 Fish Audio，开启「跟随音频翻页」可使用合成返回的文字时间轴。密钥保存在本机 Keychain，导出配置不含密钥。[Fish 音色列表接口](https://docs.fish.audio/api-reference/endpoint/model/list-models)
 
 EPUB 听书：在原书排版页底部点击「听书」，会从当前可见正文进入听书文字页并自动播放。返回原排版时恢复到刚听到的正文位置，两种阅读方式共用章内进度。
 

@@ -957,6 +957,28 @@ final class ReaderSpeechController: NSObject, ObservableObject, @preconcurrency 
         playCurrentSystemSegment()
     }
 
+    /// 试听使用表单提供的音频请求，沿用播放器的暂停、停止和系统中断处理。
+    func playHTTPPreview(load: @escaping @Sendable () async throws -> Data) {
+        stop()
+        errorMessage = nil
+        isBuffering = true
+        httpTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let audio = try await load()
+                try Task.checkCancellation()
+                isBuffering = false
+                guard activateAudioSession() else { return }
+                try playBufferedHTTPAudio(audio)
+                updateNowPlaying()
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorMessage = error.localizedDescription
+                stop()
+            }
+        }
+    }
+
     /// 开始所选渠道的分段朗读，配置试听可指定重新请求以验证密钥。
     func speakHTTP(
         engine: HttpTTS,
