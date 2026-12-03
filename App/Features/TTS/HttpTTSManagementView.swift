@@ -539,6 +539,7 @@ private struct FishVoicePickerView: View {
         var search = ""
         var page = 1
         var ownedOnly = false
+        var sort: FishVoiceSort = .score
         var attempt = 0
     }
 
@@ -561,12 +562,21 @@ private struct FishVoicePickerView: View {
         List {
             Section {
                 Picker("音色来源", selection: Binding(get: { query.ownedOnly }, set: {
-                    query = Query(search: query.search, ownedOnly: $0)
+                    query = Query(search: query.search, ownedOnly: $0, sort: query.sort)
                 })) {
                     Text("公开音色").tag(false)
                     Text("我的音色").tag(true)
                 }
                 .pickerStyle(.segmented)
+                Picker("排序", selection: Binding(get: { query.sort }, set: {
+                    // 排序变化后重新从第一页加载，保留当前关键词和音色来源。
+                    query = Query(search: query.search, ownedOnly: query.ownedOnly, sort: $0)
+                })) {
+                    ForEach(FishVoiceSort.allCases, id: \.self) { sort in
+                        Text(sort.title).tag(sort)
+                    }
+                }
+                .pickerStyle(.menu)
                 Button {
                     select(nil)
                 } label: {
@@ -605,10 +615,10 @@ private struct FishVoicePickerView: View {
         .searchable(text: $search, prompt: "搜索音色名称或关键词")
         .onSubmit(of: .search) {
             query = Query(search: search.trimmingCharacters(in: .whitespacesAndNewlines),
-                          ownedOnly: query.ownedOnly)
+                          ownedOnly: query.ownedOnly, sort: query.sort)
         }
         .onChange(of: search) { value in
-            if value.isEmpty { query = Query(ownedOnly: query.ownedOnly) }
+            if value.isEmpty { query = Query(ownedOnly: query.ownedOnly, sort: query.sort) }
         }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
@@ -649,7 +659,7 @@ private struct FishVoicePickerView: View {
         .buttonStyle(.borderless)
     }
 
-    /// 改变搜索条件或页码时取消旧请求，只展示与当前查询一致的结果。
+    /// 改变搜索、排序或页码时取消旧请求，只展示与当前查询一致的结果。
     private func load(_ query: Query) async {
         guard !Task.isCancelled else { return }
         speech.stop()
@@ -658,7 +668,7 @@ private struct FishVoicePickerView: View {
         errorMessage = nil
         do {
             let page = try await service.voices(engineID: engineID, search: query.search,
-                                                page: query.page, ownedOnly: query.ownedOnly)
+                                                page: query.page, ownedOnly: query.ownedOnly, sort: query.sort)
             try Task.checkCancellation()
             result = page
             isLoading = false

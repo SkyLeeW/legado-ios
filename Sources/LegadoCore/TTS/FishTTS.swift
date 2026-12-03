@@ -25,6 +25,22 @@ struct FishVoice: Decodable, Identifiable, Sendable {
     }
 }
 
+/// 排序值直接对应 Fish 官方音色列表接口的 sort_by 参数。
+enum FishVoiceSort: String, CaseIterable, Sendable {
+    case score
+    case taskCount = "task_count"
+    case createdAt = "created_at"
+
+    /// 展示排序依据，让用户知道当前列表按什么顺序排列。
+    var title: String {
+        switch self {
+        case .score: "综合排序"
+        case .taskCount: "使用次数"
+        case .createdAt: "创建时间"
+        }
+    }
+}
+
 /// 保留 Fish 返回的分页信息，并在服务省略 has_more 时使用可访问记录数计算下一页。
 struct FishVoicePage: Decodable, Sendable {
     static let pageSize = 25
@@ -83,8 +99,8 @@ struct FishTTSService: Sendable {
     let transport: any HTTPTransport
     let apiKey: @Sendable (Int64) throws -> String?
 
-    /// 通过官方音色库接口搜索公开音色或当前工作区自己的音色。
-    func voices(engineID: Int64, search: String, page: Int, ownedOnly: Bool) async throws -> FishVoicePage {
+    /// 将搜索条件、排序和页码交给 Fish，保证整个结果集使用同一个顺序。
+    func voices(engineID: Int64, search: String, page: Int, ownedOnly: Bool, sort: FishVoiceSort) async throws -> FishVoicePage {
         var endpoint = URLComponents()
         endpoint.scheme = "https"
         endpoint.host = "api.fish.audio"
@@ -92,7 +108,8 @@ struct FishTTSService: Sendable {
         var query: [URLQueryItem] = [
             .init(name: "page_size", value: String(FishVoicePage.pageSize)),
             .init(name: "page_number", value: String(page)),
-            .init(name: "self", value: String(ownedOnly))
+            .init(name: "self", value: String(ownedOnly)),
+            .init(name: "sort_by", value: sort.rawValue)
         ]
         if !search.isEmpty { query.append(.init(name: "title", value: search)) }
         endpoint.queryItems = query
